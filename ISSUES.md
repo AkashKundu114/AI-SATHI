@@ -4,14 +4,14 @@ This document tracks known operational constraints, pending real-world validatio
 
 ## Operational Constraints
 
-- **Local Fallback Resource Usage**: Running self-hosted Ollama and faster-whisper fallbacks requires significant system memory and dedicated VRAM. In lightweight production deployments (such as single-container Azure hosts), relying on the primary Sarvam AI API with graceful error messaging is standard practice.
+- **Local Fallback Resource Usage**: Running self-hosted Ollama and faster-whisper fallbacks requires significant system memory and dedicated VRAM. In lightweight production deployments (a single FastAPI + React app container inside a 3-service prod / 4-service dev Docker Compose stack), relying on the primary Sarvam AI API with graceful error messaging is standard practice.
 - **Azure SAS Token Expiry**: Shared Access Signature (SAS) tokens generated for WhatsApp outbound media links have a 1-hour validity window. Client applications displaying these assets should request updated URLs when tokens expire.
 - **Deduplication Storage Retention**: Webhook deduplication records and rate limit counters are stored in PostgreSQL (`webhook_dedup` and `rate_limit_counters`). Operators should set up a weekly maintenance job to run `backend/scripts/cleanup_dedup.py` or execute an equivalent SQL query to remove records older than seven days.
 
 ## Recently Resolved
 
 - **Duplicate Onboarding Records**: Resolved an issue where users entering phone numbers with varied formats (such as with or without a `+91` country code) could produce duplicate profiles. Phone numbers are now normalized before lookup and creation, with safe rollbacks on conflict.
-- **Voice Chat Route Alias**: Added `/api/chat/voice` with multipart audio parsing so browser microphone recordings can be sent directly to the speech-to-text pipeline.
+- **Voice Chat Routes**: Added `POST /api/v1/voice` and `POST /api/v1/voice/chat` under `/api/v1` with multipart audio parsing so browser microphone recordings can be sent directly to the speech-to-text pipeline.
 - **Unified JWT Secret Resolution**: Resolved occasional 401 signature mismatches between the gateway auth router and internal token validators.
 - **Browser Chat Persistence**: Added `localStorage` message history to the React web UI, preventing lost draft messages on browser reload, along with an explicit chat reset button.
 - **Docker Compose Database Override**: Added support for overriding `DATABASE_URL` directly via environment variables without editing compose files.

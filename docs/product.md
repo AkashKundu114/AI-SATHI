@@ -378,8 +378,9 @@ replacement for them.**
 
 This is roughly a 500x gap on user count and a 250x gap on daily message
 volume. Every infrastructure decision described in
-`docs/architecture.md` §11 (single Container App, Postgres-based
-dedup/rate-limiting instead of Redis, native Blob Storage instead of
+`docs/architecture.md` §11 (single FastAPI + React app container within a
+3-service prod / 4-service dev Docker Compose stack, Postgres-based
+dedup/rate-limiting instead of Redis, native Azure Blob Storage instead of
 MinIO, no local-model fallback provisioned) is sized for the **right-hand
 column**, not the left. None of it should be read as a claim about how
 the product would be built at 50,000 users - see §10.5 below for the
@@ -387,11 +388,11 @@ explicit signals to watch for outgrowing this tier.
 
 ### 10.2 NFR table (§6) at pilot scale
 
-- **Availability:** the pilot runs a single Container App replica
-  (`docs/architecture.md` §11.6) - a deploy or crash causes a short
-  availability gap, which does not meet the 99.5%-uptime target in §6 in
-  the strict sense of "no single point of failure." Acceptable risk at 100
-  users; not acceptable at anything resembling the PRD's target scale.
+- **Availability:** the pilot runs a single app container replica inside
+  `docker-compose.prod.yml` (`docs/architecture.md` §11.6) - a deploy or crash
+  causes a short availability gap, which does not meet the 99.5%-uptime target
+  in §6 in the strict sense of "no single point of failure." Acceptable risk at
+  100 users; not acceptable at anything resembling the PRD's target scale.
 - **Scalability:** the pilot's infrastructure has not been load-tested
   anywhere near 50,000 concurrent sessions or 500,000 msgs/day, and isn't
   intended to be at this stage - it is intentionally right-sized for
@@ -432,7 +433,7 @@ single geographic cluster.
 
 Move off the Azure low-cost shape (`docs/architecture.md` §11) when **any**
 of the following show up in real metrics, not before:
-- Container App CPU/memory consistently pegged, or Postgres CPU climbing
+- App container CPU/memory consistently pegged, or Postgres CPU climbing
   from dedup/rate-limit writes specifically (§11.1's stated trade-off).
 - Turn latency visibly degrading under concurrent load (§11.2's stated
   trade-off - no queue backpressure).

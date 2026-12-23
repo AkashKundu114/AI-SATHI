@@ -24,7 +24,7 @@ one place rather than scattered across commit messages.
 - **`gateway/main.py`**'s webhook handler never raises past a 200 response -
   Meta gets acknowledged regardless of what happens downstream, so a bad
   payload can't trigger a retry storm.
-- **STT cascade** (`provider_cascade.py`) tries Sarvam's Saaras V3, then
+- **STT cascade** (`provider_cascade.py`) tries Sarvam's `saaras:v4` (fallback `saaras:v3`, `0.60` STT confidence floor), then
   falls back to a free self-hosted `faster-whisper` model - a single
   provider outage doesn't take voice input down.
 
@@ -57,12 +57,10 @@ one place rather than scattered across commit messages.
   distinct from `WA_WEBHOOK_VERIFY_TOKEN`, which is only used in the
   one-time GET handshake and is not a secret in the same sense.
 - Postgres is bound to `127.0.0.1` only in local `docker-compose.yml` -
-  never exposed to the host's public network interface. *(In the Azure
-  deployment, Postgres is an Azure Database for PostgreSQL Flexible
-  Server, reached over Azure's internal network with a firewall rule
-  scoped to Azure services - see `infra/modules/postgres.bicep`. No Redis
-  or MinIO exposure surface exists anymore to worry about at all - see
-  §7.3.)*
+  never exposed to the host's public network interface. (In production, the app
+  runs as a single FastAPI + React container within the 3-service `docker-compose.prod.yml`
+  stack: `postgres`, `gateway`, `caddy`. No `infra/` or `.bicep` files exist in this
+  repository; no Redis or MinIO exposure surface exists anymore - see §7.3.)
 - All containers run as a non-root `appuser`. *(Now one Dockerfile instead
   of five - verify this directive survives any future edit, since there's
   no second image to catch a regression by comparison; see
@@ -107,9 +105,7 @@ one place rather than scattered across commit messages.
   by the platform), which removes most of the original internal-mTLS
   question rather than answering it differently. See §7 below.
 - No IP-allowlisting of Meta's webhook ranges at the app level - do this at
-  your cloud firewall/security-group layer instead (Azure: an NSG or
-  Container Apps' own IP restrictions feature; search "WhatsApp Cloud
-  API webhook IP ranges" for the current list before a real launch).
+  your cloud firewall/security-group layer or Caddy reverse proxy instead.
 - The local-model fallback (`USE_LOCAL_MODELS=true`) is optional and off by
   default - in the Azure low-cost deployment specifically, it is not
   provisioned at all (no GPU box exists to point it at) - see §7.5 and
@@ -155,10 +151,8 @@ mitigation options.
 
 `docs/red-team.md` CRIT-1 (unauthenticated Redis/Ollama reachable on the
 host network) is not "fixed" in this deployment so much as **moot** -
-there is no Redis and no Ollama to expose. Postgres remains, reached only
-through Azure's managed Flexible Server networking (`infra/modules/postgres.bicep`'s
-firewall rule scoped to Azure services, standard TLS in transit) rather
-than a raw container port binding. This removes an entire category of
+there is no Redis and no Ollama to expose. Postgres remains isolated on the internal Docker Compose network (no `infra/modules/postgres.bicep`
+exists in this repo). This removes an entire category of
 "did we remember to bind this to loopback" mistakes by removing the
 services that needed that discipline in the first place - a smaller
 attack surface by subtraction, not by hardening.
@@ -221,13 +215,13 @@ flowchart TD
 ```
 
 - **Human-in-the-Loop Isolation**: The core ledger database is strictly unreachable without explicit affirmative confirmation (`হ্যাঁ`). Cancellations (`না`) and general chit-chat execute with 0 database write operations.
-- **Circuit Breaker Resilience**: Upstream Sarvam outages are caught via `ModelUnavailableError` with friendly, localized Bengali fallbacks.
+- **Circuit Breaker Resilience**: Upstream Sarvam outages are caught via circuit breaker (**5 failures / 30s cooldown**, `0.80` LLM / `0.60` STT confidence floor) raising `ModelUnavailableError` with friendly, localized Bengali fallbacks.
 - **Password Hashing & Unified JWT**: User credentials are protected using PBKDF2 with SHA-256 and unique salts; API tokens use standard HMAC-SHA256 signatures with unified secret resolution across all gateway endpoints.
 - **Rate-Limiting & Spend Guards**: Token bucket per-user rate limits (30 req/hr) and platform-level spend ceilings prevent denial-of-wallet vectors.
 - **Audit Logging & K-Anonymity**: All security events logged to `audit_logs`; collective price benchmarking data enforces $k \ge 5$ differential privacy clustering.
 
 ### 8.2 Comprehensive Test Matrix Pass
 
-- **Unit & Integration Test Suite**: **390 Tests Passed (100% Pass Rate)**
+- **Unit & Integration Test Suite**: **390 passed, 0 failed, 0 skipped** offline pytest tests across **58 test files** (`71.54%` line / `60.89%` branch coverage on `shared/`)
 - **Coverage Areas**: Intent routing, Bengali number parsing, dialect slang normalization, multi-turn context continuation, PDF statement generation, HMAC webhook verification, and circuit breaker resilience.
 

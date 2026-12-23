@@ -27,8 +27,8 @@ Access the web interface at `http://localhost:8000/`. Default administrative cre
 
 Detailed changelog notes and repository release tags are documented in the root [CHANGELOG.md](../CHANGELOG.md):
 
-- **v2.1.0** (2026-08-26): Web UI chat persistence, PBKDF2 authentication, `/api/chat/voice` endpoint, database URL override, and documentation export tooling.
-- **v2.0.0** (2026-08-20): Full Sarvam AI model migration, LangGraph state machine, PostgreSQL checkpointer, 390 offline tests, and Azure deployment.
+- **v2.1.0** (2026-08-26): Web UI chat persistence, PBKDF2 authentication, `POST /api/v1/voice` and `POST /api/v1/voice/chat` endpoints, database URL override, and documentation export tooling.
+- **v2.0.0** (2026-08-20): Full Sarvam AI model migration, 14-node LangGraph state machine (`MemorySaver()`), 390 offline pytest tests across 58 files, and single app container Compose deployment (with Azure Blob Storage).
 - **v1.0.0** (2026-08-01): Initial prototype release with WhatsApp voice ledger, catalog generation, and rule-based pricing.
 
 ## Visual Architecture References

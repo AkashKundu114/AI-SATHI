@@ -439,17 +439,18 @@ genuine bloat/vacuum problem a year into a pilot nobody revisits.
 
 More pressing at pilot scale: **every single inbound webhook message now costs at
 least one, usually two, synchronous Postgres round-trips** (`mark_seen_or_skip` +
-`check_and_increment_rate_limit`) on the *same* connection pool the LangGraph
-checkpointer and every domain read/write already share. This is explicitly flagged as
+`check_and_increment_rate_limit`) on the *same* connection pool every domain
+read/write already shares (note: the LangGraph checkpointer currently uses
+in-memory `MemorySaver()`, not Postgres; persistent Postgres checkpointing is
+planned future work). This is explicitly flagged as
 an acceptable trade-off in `docs/architecture.md` §11.1 at 2,000 msgs/day - this
 red-team finding is not "this is broken," it's "this is the thing to watch first if
 traffic grows," matching that section's own stated trigger.
 
 **Fix:**
 ```sql
--- Run as a scheduled job (Azure Container Apps has no built-in cron; use an
--- Azure Function on a Timer trigger, or a `pg_cron` extension if your Flexible
--- Server tier supports it) - NOT wired up anywhere in this codebase yet.
+-- Run prune_webhook_dedup() from migrations/0008_dedup_retention.sql via a scheduled
+-- host cron job or backend/scripts/cleanup_dedup.py.
 DELETE FROM webhook_dedup WHERE created_at < NOW() - INTERVAL '7 days';
 DELETE FROM rate_limit_counters WHERE hour_bucket < (EXTRACT(EPOCH FROM NOW()) / 3600 - 168)::BIGINT;
 ```
@@ -467,8 +468,8 @@ message that triggers heavy synchronous work - WeasyPrint PDF rendering (CRIT-2'
 renderer, still CPU-bound even with the SSRF fix applied), `faster-whisper` CPU
 transcription (HIGH-2's un-isolated blast radius, now sharper), or a slow Sarvam call
 that falls all the way through to `ModelUnavailableError` after exhausting retries -
-now directly competes for the same worker process handling `POST /webhook/whatsapp`
-for every other concurrent user.
+now directly competes for the same worker process handling `POST /webhook/web`
+(with `1 MB` payload limit and HMAC-SHA256 verification) for every other concurrent user.
 
 At this pilot's actual traffic (a few messages/minute), this is very unlikely to be
 noticeable. It becomes a real concern under either (a) an unexpectedly bursty day
@@ -476,21 +477,18 @@ noticeable. It becomes a real concern under either (a) an unexpectedly bursty da
 who has your webhook URL and app secret's public verification requirements figured
 out well enough to send crafted, expensive-to-process payloads repeatedly (e.g.
 maximum-size images/audio right at HIGH-2's size cap, back to back). Because there is
-exactly **one replica** (`maxReplicas: 1`, `docs/architecture.md` §11.6), there is no
+exactly **one app container replica** in `docker-compose.prod.yml` (`docs/architecture.md` §11.6), there is no
 horizontal headroom to absorb this - a sustained burst degrades the webhook's own
 ack latency, which risks Meta's own retry/backoff behavior kicking in and compounding
 load.
 
 **Fix, in order of effort:**
-1. Cheapest: raise `maxReplicas` to 2 in `infra/modules/containerapps.bicep` - gives
-   Container Apps' own CPU-based autoscale a second instance to shed load to, at
-   roughly double the compute line-item cost. Still no queue, but removes the
-   single-point-of-saturation risk.
-2. Correct, if traffic genuinely grows: reintroduce a real queue (Azure Service Bus +
-   a second, independently-scaled Container App consuming it) exactly as
-   `docs/architecture.md` §11.2 already recommends as the first thing to do if this
-   tier is outgrown - do not silently keep raising `maxReplicas` indefinitely as a
-   substitute for that.
+1. Cheapest: scale the gateway container horizontally behind Caddy/load balancer -
+   gives a second instance to shed load to, at roughly double the compute cost.
+   Still no queue, but removes the single-point-of-saturation risk. (No `infra/`
+   or `.bicep` files exist in this repository; deployment uses `docker-compose.prod.yml`.)
+2. Correct, if traffic genuinely grows: reintroduce a real queue (e.g., Azure Service Bus +
+   a separate consumer container) exactly as `docs/architecture.md` §11.2 recommends.
 
 ## 11.3 MED - Azure Blob Storage account key is parsed directly out of the connection string for SAS generation
 
@@ -505,8 +503,8 @@ def _account_key_from_connection_string(conn_str: str) -> str:
 `generate_read_url()` needs the raw account key to sign a SAS token, and the only
 place that key currently lives is inside `AZURE_STORAGE_CONNECTION_STRING` - the same
 secret used for every other Blob operation. This is not a vulnerability by itself (the
-key is already in Key Vault, injected as a Container App secret the same way every
-other credential in this deployment is), but it does mean **the single connection
+key is injected as an environment secret like every other credential in this
+deployment), but it does mean **the single connection
 string secret has full read/write/delete access to the entire storage account**, not
 a narrower "generate read-only SAS tokens only" scope. Compare this to the AWS
 presigned-URL pattern the old `s3_client.py` used, which *could* (though this codebase
@@ -523,13 +521,11 @@ radius than the old MinIO setup's equivalent credential, which was already scope
 a single bucket by convention (not by IAM, but at least not shared with a whole Azure
 subscription's storage account).
 
-## 11.4 LOW - Single Container App replica means no security-patch rolling deploy
+## 11.4 LOW - Single app container replica means no security-patch rolling deploy
 
-**File:** `infra/modules/containerapps.bicep`
+**File:** `docker-compose.prod.yml` (deployed via `.github/workflows/deploy.yml` SSH)
 
-With `minReplicas: 1, maxReplicas: 1`, any deploy (including a security patch to a
-dependency) briefly takes the app offline rather than rolling traffic to a second
-healthy replica first. Not a vulnerability in the traditional sense, but worth naming
+With a single `gateway` container inside the 3-service prod Compose stack (`postgres`, `gateway`, `caddy`), any deploy (including a security patch to a dependency) briefly takes the app offline rather than rolling traffic to a second healthy replica first. Not a vulnerability in the traditional sense, but worth naming
 in a security document: **the cheapest configuration and the most-available
 configuration are in direct tension here**, and this deployment has explicitly chosen
 cost over availability at this pilot scale (`docs/architecture.md` §11.6 already
@@ -574,7 +570,7 @@ tier, per `docs/product.md` §10.5's stated scale-up triggers.
 
 ### 12.3 Penetration Testing Verification
 
-- **Automated Test Suite**: 390 test scenarios executed via pytest across unit, integration, and security suites.
-- **Pass Rate**: **100% (390 passed, 0 failed)**.
-- **Circuit Breaker Verification**: Tested Sarvam API failure cascade and fallback degradation with zero state loss or unhandled exceptions.
+- **Automated Test Suite**: 390 test scenarios executed via pytest across 58 test files (unit, integration, and security suites).
+- **Pass Rate**: **390 passed, 0 failed, 0 skipped** (`71.54%` line / `60.89%` branch coverage on `shared/`).
+- **Circuit Breaker Verification**: Tested Sarvam API failure cascade (**5 failures / 30s cooldown**, `0.80` LLM / `0.60` STT confidence floor) and fallback degradation with zero state loss or unhandled exceptions.
 

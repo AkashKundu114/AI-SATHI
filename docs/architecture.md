@@ -15,22 +15,23 @@ read/wrote Redis session state by convention. Nothing enforced that a task left 
 session in a valid state; debugging "why did the assistant get stuck" meant manual inspection of Redis instances.
 
 **v2 decision:** Replace the router + Celery-task-per-feature pattern with a single
-**LangGraph `StateGraph`** (`services/orchestrator/graph.py`). Conversation state is a
-typed object, persisted via LangGraph's Postgres checkpointer (not raw Redis hashes),
-so every turn is resumable, replayable, and inspectable. Intent classification,
-ledger entry, scheme RAG, and confirmation are *nodes* with explicit edges, not
-separate Celery entrypoints. This is the dominant 2026 pattern for stateful,
+**LangGraph `StateGraph`** (`services/orchestrator/graph.py`, 14 nodes). Conversation state is a
+typed object; currently the graph compiles with **`MemorySaver()`** (in-memory checkpointer —
+state is lost on process restart; persistent PostgreSQL checkpointing is planned future work).
+Intent classification, ledger entry, scheme RAG, and confirmation are *nodes* with explicit
+edges, not separate Celery entrypoints. This is the dominant 2026 pattern for stateful,
 branching, human-in-the-loop agents (Klarna, Replit, Elastic all run LangGraph for
 this exact reason - see `docs/archive/research/agent-frameworks.md`).
 
-Celery is **kept** only as the execution substrate (so a slow node doesn't block the
-20s WhatsApp webhook ack) - LangGraph runs *inside* a Celery task, not instead of it.
+Historically, Celery was **kept** only as the execution substrate (so a slow node wouldn't block the
+20s WhatsApp webhook ack) - LangGraph ran *inside* a Celery task, not instead of it.
 
-> **Superseded, see §11 below.** As of the Azure low-cost pass, Celery (and the Redis
-> broker it needed) has been removed entirely - LangGraph now runs inside a FastAPI
-> `BackgroundTask` in the same process as the webhook. The reasoning above about
-> *why LangGraph replaced the keyword router* still holds; only the execution
-> substrate underneath it changed.
+> **Superseded, see §11 below.** Celery (and the Redis broker it needed) has been removed
+> entirely - LangGraph now runs inside a FastAPI `BackgroundTask` in the same process as the
+> **`/webhook/web`** endpoint (with a `1 MB` payload limit and HMAC-SHA256 verification).
+> There is no separate Celery worker or 20s WhatsApp ack hop. The reasoning above about
+> *why LangGraph replaced the keyword router* still holds; only the execution substrate
+> underneath it changed.
 
 ## 2. Voice stack: Bhashini-primary → Sarvam-primary, free local fallback
 
@@ -42,7 +43,7 @@ latency-sensitive production traffic.
 
 **v2 decision:** `services/voice_gateway/provider_cascade.py` tries, in order:
 
-1. **Saaras V3** (Sarvam's STT model) - primary, paid, best accuracy/latency.
+1. **`saaras:v4`** (fallback: `saaras:v3`; Sarvam's STT model) - primary, paid, best accuracy/latency (`0.60` STT confidence floor in `provider_cascade.py`).
 2. **Self-hosted fine-tuned `faster-whisper`** - free, zero marginal cost, the only
    fallback tier (see §8 below - this is no longer an optional nicety, it's the sole
    safety net now that OpenAI has been removed entirely).
@@ -126,10 +127,10 @@ cost-sensitive AGPL posture) wraps every LangGraph node and LLM call. This is wh
 makes a multi-step, multi-provider agent debuggable by an intern in week one instead
 of guessed-at from logs.
 
-> **Update, §11 below:** in the Azure low-cost deployment, self-hosted Langfuse is
-> **not provisioned** (it would be a fifth always-on service at this scale). Tracing
-> is optional and off by default (`LANGFUSE_PUBLIC_KEY` blank); Container Apps'
-> built-in Log Analytics integration is the only observability layer actually running.
+> **Update, §11 below:** in the actual VM deployment, self-hosted Langfuse is
+> **not provisioned** (it would be an extra always-on service at this scale). Tracing
+> is optional and off by default (`LANGFUSE_PUBLIC_KEY` blank); Docker container logs
+> are the primary observability layer actually running.
 
 ---
 
@@ -189,7 +190,9 @@ Vision, Advertisement, Negotiation, Speech) now has exactly **two** tiers:
 
 1. **Sarvam** (paid, primary) - `sarvam-30b` for standard-tier text tasks,
    `sarvam-105b` for advanced tasks (ads, negotiation, pricing phrasing),
-   `sarvam-vision` for product photo identification, `saaras:v3` for STT.
+   `sarvam-vision` for product photo identification, `saaras:v4` (fallback: `saaras:v3`) for STT.
+   Circuit breaker in `model_router.py`: **5 consecutive failures / 30s cooldown**, with a
+   `0.80` LLM confidence floor (`0.60` STT confidence floor in `provider_cascade.py`).
 2. **Local Ollama** (free, self-hosted) - the *only* fallback. `faster-whisper`
    remains the dedicated STT fallback specifically (it doesn't run through
    the general Ollama chat/vision path).
@@ -395,8 +398,9 @@ phone number per hour bucket, upserted with
 
 **Known trade-off, stated plainly:** a Postgres `INSERT` is slower than a
 Redis `SETNX` (milliseconds vs. microseconds) and adds one more round-trip
-to the same database that also holds the LangGraph checkpointer and every
-domain table. At 2,000 msgs/day this is invisible. It would **not** be the
+to the same database that holds every domain table (note: the LangGraph
+checkpointer currently uses in-memory `MemorySaver()`, not Postgres; persistent
+Postgres checkpointing is planned future work). At 2,000 msgs/day this is invisible. It would **not** be the
 right call at, say, 50,000 msgs/day - revisit Redis (or a cheaper
 alternative like Azure Cache for Redis's Basic tier) if/when Postgres CPU
 becomes the actual bottleneck, evidenced by metrics, not assumed in
@@ -404,17 +408,17 @@ advance.
 
 ### 11.2 Celery removed - turns run in-process via FastAPI BackgroundTasks
 
-**What Celery did:** ran the LangGraph turn invocation in a separate
+**What Celery did (historically):** ran the LangGraph turn invocation in a separate
 worker process/container, so a slow node (an LLM call, WeasyPrint
-rendering) couldn't block the webhook's own request handling or its
-20-second ack window to Meta.
+rendering) couldn't block the webhook's own request handling or Meta's legacy
+20-second ack window.
 
 **Why it's gone:** that isolation is only valuable when concurrent turns
 are common enough that one slow turn could genuinely starve the webhook
 handler. At a few messages per minute, the webhook process has ample spare
 capacity to also run the turn itself - there's no realistic concurrency
 level at this traffic volume where a second process actually buys you
-anything, and it was costing a second always-on Container App plus the
+anything, and it was costing a second always-on container plus the
 Redis broker in §11.1.
 
 **What replaced it:** `services/gateway/turn_processor.py` -
@@ -422,7 +426,8 @@ Redis broker in §11.1.
 `celery_entrypoint.py::_process_turn_async` (same LangGraph invocation,
 same outbound-message delivery loop for text/document/image/flow
 messages), called via `background_tasks.add_task(...)` from
-`services/gateway/main.py` immediately after the webhook acks Meta - so
+`services/gateway/main.py` at **`/webhook/web`** (with `1 MB` payload limit
+and HMAC-SHA256 verification) immediately after returning the ack - so
 the ack itself is still fast and independent of how long the turn actually
 takes to process.
 
@@ -433,10 +438,9 @@ the container crashes mid-turn, that turn is simply lost - no Celery
 retry). At this pilot's scale, a lost turn is rare and recoverable by the
 user resending; it would not be acceptable at higher stakes or higher
 volume. **The first thing to reintroduce if traffic grows** is a real
-queue - Azure Service Bus (cheap, serverless-billed) plus a second,
-KEDA-autoscaled Container App consuming it - not a return to
-Celery+Redis specifically, since Service Bus removes the Redis dependency
-Celery would otherwise reintroduce.
+queue (e.g., Azure Service Bus with a separate consumer container) - not a
+return to Celery+Redis specifically, since a managed queue removes the
+Redis dependency Celery would otherwise reintroduce.
 
 ### 11.3 MinIO removed - native Azure Blob Storage
 
@@ -488,25 +492,26 @@ past what a single external vendor can promise.
 ### 11.5 What this buys, in one sentence
 
 Going from (gateway + worker + Redis + MinIO, ~4 always-on
-services) to (one container app + Postgres + Blob Storage, ~2
-paid line items) cuts the pilot's fixed monthly infrastructure cost by
-roughly half, with the trade-offs listed in each subsection above
-explicitly accepted at this specific traffic volume - not silently
+services) to a **single FastAPI + React app container** within a **3-service prod**
+(`postgres`, `gateway`, `caddy`) / **4-service dev** (`postgres`, `azurite`, `app`, `caddy`)
+Docker Compose stack (plus Azure Blob Storage via `azure-storage-blob` with SAS URLs in production)
+cuts the pilot's fixed monthly infrastructure cost meaningfully, with the trade-offs listed
+in each subsection above explicitly accepted at this specific traffic volume - not silently
 assumed to hold at any larger scale.
+
+> **Deployment reality check:** No `infra/` directory or `.bicep` files exist in this repository.
+> `.github/workflows/deploy.yml` deploys via SSH to a VM running `docker compose -f docker-compose.prod.yml up -d`.
 
 ### 11.6 What's still open after this pass
 
-- Single Container App replica (`minReplicas: maxReplicas: 1`) means no
+- Single app container replica inside `docker-compose.prod.yml` means no
   high availability - a deploy or crash causes a short gap in webhook
   availability. Acceptable at 100 users; revisit before a larger rollout.
 - No queue-based backpressure (§11.2) - a burst well above this pilot's
   expected volume could make the webhook process feel sluggish, since
   turn-processing now shares its CPU/memory budget.
-- `tests/unit/test_catalog_node.py`'s fake-S3 fixtures still mock the old
-  `boto3`-shaped client and need updating to mock `blob_client` instead
-  before that test file is green again.
-- See `README-azure-deploy.md` at the repo root for the concrete cost
-  breakdown and deploy steps that go with this section.
+- In-memory `MemorySaver()` checkpointer in `graph.py` loses active multi-turn
+  state on container restart (persistent Postgres checkpointing is planned future work).
 
 ---
 
@@ -690,7 +695,7 @@ sequenceDiagram
 
 ### 13.6 Web Platform, Authentication & Chat State
 - **User Authentication**: Gateway routes provide user registration and login with PBKDF2 password hashing, issuing standard JWT tokens with unified secret resolution.
-- **Voice Chat Route**: Dedicated `/api/chat/voice` endpoint accepts multipart audio uploads directly from browser recording interfaces.
+- **Voice Chat Routes**: Dedicated `POST /api/v1/voice` and `POST /api/v1/voice/chat` endpoints accept multipart audio uploads directly from browser recording interfaces.
 - **Browser State**: The React web interface persists ongoing chat turns in browser `localStorage`, preventing data loss on accidental reloads, with a dedicated chat reset control.
 - **Phone Number Normalization**: User lookup and onboarding flows match Indian phone variations (`+91`, 10-digit formats) to avoid duplicate user accounts.
 
